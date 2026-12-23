@@ -8,6 +8,7 @@
 
 #import "Connection.h"
 #import "Utils.h"
+#import "VideoSignposts.h"
 
 #import <VideoToolbox/VideoToolbox.h>
 
@@ -39,6 +40,7 @@ static int activeVideoFormat;
 static video_stats_t currentVideoStats;
 static video_stats_t lastVideoStats;
 static NSLock* videoStatsLock;
+static RTP_VIDEO_STATS lastRtpVideoStats;
 
 static SDL_AudioStream* audioStream;
 static OPUS_MULTISTREAM_CONFIGURATION audioConfig;
@@ -54,6 +56,7 @@ int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void*
     activeVideoFormat = videoFormat;
     memset(&currentVideoStats, 0, sizeof(currentVideoStats));
     memset(&lastVideoStats, 0, sizeof(lastVideoStats));
+    memset(&lastRtpVideoStats, 0, sizeof(lastRtpVideoStats));
     return 0;
 }
 
@@ -131,7 +134,27 @@ void DrStop(void)
     }
 }
 
-int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
+static void EmitStatsWindowSignpost(const video_stats_t* stats)
+{
+    // The RTP counters grow for the whole stream, so emit the change in this window.
+    // Unsigned subtraction also gives the correct change after byteCountReceived wraps.
+    // Update the baseline in each window, also when no tool records. Otherwise the
+    // first window of a recording reports the counts since the stream started.
+    RTP_VIDEO_STATS rtpStats;
+    LiGetRTPVideoStats(&rtpStats);
+    os_signpost_event_emit(VideoSignpostLog(), OS_SIGNPOST_ID_EXCLUSIVE, "StatsWindow",
+                           "frames=%d networkDropped=%d videoPackets=%u fecPackets=%u fecRecovered=%u fecFailed=%u bytes=%u",
+                           stats->totalFrames,
+                           stats->networkDroppedFrames,
+                           rtpStats.packetCountVideo - lastRtpVideoStats.packetCountVideo,
+                           rtpStats.packetCountFec - lastRtpVideoStats.packetCountFec,
+                           rtpStats.packetCountFecRecovered - lastRtpVideoStats.packetCountFecRecovered,
+                           rtpStats.packetCountFecFailed - lastRtpVideoStats.packetCountFecFailed,
+                           rtpStats.byteCountReceived - lastRtpVideoStats.byteCountReceived);
+    lastRtpVideoStats = rtpStats;
+}
+
+static int SubmitDecodeUnit(PDECODE_UNIT decodeUnit)
 {
     int offset = 0;
     int ret;
@@ -154,12 +177,18 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
             [videoStatsLock lock];
             lastVideoStats = currentVideoStats;
             [videoStatsLock unlock];
+
+            EmitStatsWindowSignpost(&currentVideoStats);
             
             memset(&currentVideoStats, 0, sizeof(currentVideoStats));
             currentVideoStats.startTime = now;
         }
         
         // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
+        if (decodeUnit->frameNumber > lastFrameNumber + 1) {
+            os_signpost_event_emit(VideoSignpostLog(), OS_SIGNPOST_ID_EXCLUSIVE, "NetworkDrop",
+                                   "frames=%d", decodeUnit->frameNumber - (lastFrameNumber + 1));
+        }
         currentVideoStats.networkDroppedFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
         currentVideoStats.totalFrames += decodeUnit->frameNumber - (lastFrameNumber + 1);
         lastFrameNumber = decodeUnit->frameNumber;
@@ -207,6 +236,25 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
                                  length:offset
                              bufferType:BUFFER_TYPE_PICDATA
                              decodeUnit:decodeUnit];
+}
+
+int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
+{
+    os_log_t log = VideoSignpostLog();
+
+    // queueUs is the time from frame assembly to now. receiveUs is the time from
+    // the first to the last packet of the frame.
+    os_signpost_interval_begin(log, OS_SIGNPOST_ID_EXCLUSIVE, "SubmitFrame",
+                               "frame=%d type=%d bytes=%d queueUs=%llu receiveUs=%llu hostLatencyTenthsMs=%u",
+                               decodeUnit->frameNumber,
+                               decodeUnit->frameType,
+                               decodeUnit->fullLength,
+                               LiGetMicroseconds() - decodeUnit->enqueueTimeUs,
+                               decodeUnit->enqueueTimeUs - decodeUnit->receiveTimeUs,
+                               decodeUnit->frameHostProcessingLatency);
+    int ret = SubmitDecodeUnit(decodeUnit);
+    os_signpost_interval_end(log, OS_SIGNPOST_ID_EXCLUSIVE, "SubmitFrame", "result=%d", ret);
+    return ret;
 }
 
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)

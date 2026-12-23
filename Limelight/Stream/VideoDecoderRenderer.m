@@ -8,6 +8,7 @@
 
 #import "VideoDecoderRenderer.h"
 #import "StreamView.h"
+#import "VideoSignposts.h"
 
 #if !__has_include(<libavcodec/avcodec.h>)
 #error "Missing dependencies. Please run 'python3 setup-deps.py' to fetch prebuilt libraries."
@@ -132,9 +133,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 {
     VIDEO_FRAME_HANDLE handle;
     PDECODE_UNIT du;
-    
+    int submittedFrames = 0;
+    BOOL heldFrame = NO;
+
+    os_log_t log = VideoSignpostLog();
+    os_signpost_interval_begin(log, OS_SIGNPOST_ID_EXCLUSIVE, "DisplayLink",
+                               "pending=%d", LiGetPendingVideoFrames());
+
     while (LiPollNextVideoFrame(&handle, &du)) {
         LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
+        submittedFrames++;
         
         if (framePacing) {
             // Calculate the actual display refresh rate
@@ -148,11 +156,15 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                 // Keep one pending frame to smooth out gaps due to
                 // network jitter at the cost of 1 frame of latency
                 if (LiGetPendingVideoFrames() == 1) {
+                    heldFrame = YES;
                     break;
                 }
             }
         }
     }
+
+    os_signpost_interval_end(log, OS_SIGNPOST_ID_EXCLUSIVE, "DisplayLink",
+                             "submitted=%d held=%d", submittedFrames, heldFrame);
 }
 
 - (void)stop
